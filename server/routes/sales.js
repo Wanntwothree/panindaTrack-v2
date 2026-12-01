@@ -1,9 +1,35 @@
-// Sales API Routes
+// Sales API Routes - Compatible with SQLite (local) + PostgreSQL (production)
 
 import express from 'express';
 import { query, getClient } from '../db/pool.js';
+import crypto from 'crypto';
 
 const router = express.Router();
+
+// Helper to detect database type
+function isPostgres() {
+  return process.env.NODE_ENV === 'production' ||
+         process.env.DATABASE_URL ||
+         (process.env.DB_HOST && process.env.DB_PASSWORD);
+}
+
+// Date filter helpers
+function getDateFilter(period) {
+  if (isPostgres()) {
+    switch (period) {
+      case 'today': return "AND s.created_at >= CURRENT_DATE";
+      case 'week': return "AND s.created_at >= CURRENT_DATE - INTERVAL '7 days'";
+      case 'month': return "AND s.created_at >= CURRENT_DATE - INTERVAL '30 days'";
+    }
+  } else {
+    switch (period) {
+      case 'today': return "AND s.created_at >= date('now')";
+      case 'week': return "AND s.created_at >= date('now', '-7 days')";
+      case 'month': return "AND s.created_at >= date('now', '-30 days')";
+    }
+  }
+  return '';
+}
 
 // GET /api/sales - List all sales (with pagination)
 router.get('/', async (req, res) => {
@@ -12,22 +38,31 @@ router.get('/', async (req, res) => {
     const limit = parseInt(req.query.limit) || 20;
     const offset = (page - 1) * limit;
 
+    // Use simpler query without JOIN to avoid SQLite GROUP BY issues
     const [salesResult, countResult] = await Promise.all([
       query(
-        `SELECT s.*, COUNT(si.id) as item_count
-         FROM sales s
-         LEFT JOIN sale_items si ON s.id = si.sale_id
-         GROUP BY s.id
-         ORDER BY s.created_at DESC
-         LIMIT $1 OFFSET $2`,
+        `SELECT * FROM sales ORDER BY created_at DESC LIMIT $1 OFFSET $2`,
         [limit, offset]
       ),
-      query('SELECT COUNT(*) FROM sales'),
+      query('SELECT COUNT(*) as count FROM sales'),
     ]);
+
+    // Get item counts for each sale separately (works in both SQLite and PostgreSQL)
+    const salesWithCounts = [];
+    for (const sale of salesResult.rows) {
+      const itemsResult = await query(
+        'SELECT COUNT(*) as item_count FROM sale_items WHERE sale_id = $1',
+        [sale.id]
+      );
+      salesWithCounts.push({
+        ...sale,
+        item_count: parseInt(itemsResult.rows[0].item_count)
+      });
+    }
 
     res.json({
       success: true,
-      data: salesResult.rows,
+      data: salesWithCounts,
       pagination: {
         page,
         limit,
@@ -36,6 +71,7 @@ router.get('/', async (req, res) => {
       },
     });
   } catch (error) {
+    console.error('Fetch sales error:', error);
     res.status(500).json({ success: false, error: 'Failed to fetch sales' });
   }
 });
@@ -69,6 +105,7 @@ router.get('/:id', async (req, res) => {
       },
     });
   } catch (error) {
+    console.error('Fetch sale error:', error);
     res.status(500).json({ success: false, error: 'Failed to fetch sale' });
   }
 });
@@ -77,7 +114,9 @@ router.get('/:id', async (req, res) => {
 router.post('/', async (req, res) => {
   const client = await getClient();
   try {
-    await client.query('BEGIN');
+    if (isPostgres()) {
+      await client.query('BEGIN');
+    }
 
     const { items } = req.body; // Array of { product_id, quantity }
 
@@ -97,9 +136,10 @@ router.post('/', async (req, res) => {
         throw new Error('Each item must have product_id and positive quantity');
       }
 
-      // Get product with lock
+      // Get product with lock (PostgreSQL only)
+      const lockClause = isPostgres() ? 'FOR UPDATE' : '';
       const productResult = await client.query(
-        'SELECT * FROM products WHERE id = $1 FOR UPDATE',
+        `SELECT * FROM products WHERE id = $1 ${lockClause}`,
         [product_id]
       );
 
@@ -128,10 +168,21 @@ router.post('/', async (req, res) => {
     }
 
     // Create sale record
-    const saleResult = await client.query(
-      'INSERT INTO sales (total_amount) VALUES ($1) RETURNING *',
-      [totalAmount]
-    );
+    let saleResult;
+    if (isPostgres()) {
+      saleResult = await client.query(
+        'INSERT INTO sales (total_amount) VALUES ($1) RETURNING *',
+        [totalAmount]
+      );
+    } else {
+      // SQLite - generate id and insert
+      const saleId = crypto.randomUUID();
+      await client.query(
+        'INSERT INTO sales (id, total_amount) VALUES ($1, $2)',
+        [saleId, totalAmount]
+      );
+      saleResult = await client.query('SELECT * FROM sales WHERE id = $1', [saleId]);
+    }
 
     const sale = saleResult.rows[0];
 
@@ -144,28 +195,47 @@ router.post('/', async (req, res) => {
       );
 
       // Update product quantity
+      const nowFn = isPostgres() ? 'NOW()' : "datetime('now')";
       await client.query(
-        'UPDATE products SET quantity = $1, updated_at = NOW() WHERE id = $2',
+        `UPDATE products SET quantity = $1, updated_at = ${nowFn} WHERE id = $2`,
         [item.new_quantity, item.product_id]
       );
 
       // Log stock change
-      await client.query(
-        `INSERT INTO stock_logs (product_id, product_name, action, quantity_changed, previous_quantity, new_quantity, reference_id, reference_type, notes)
-         VALUES ($1, $2, 'sale', $3, $4, $5, $6, 'sale', $7)`,
-        [
-          item.product_id,
-          item.product_name,
-          item.quantity,
-          item.prev_quantity,
-          item.new_quantity,
-          sale.id,
-          `Sale #${sale.id.substring(0, 8)}`
-        ]
+      const logSql = isPostgres()
+        ? `INSERT INTO stock_logs (product_id, product_name, action, quantity_changed, previous_quantity, new_quantity, reference_id, reference_type, notes)
+           VALUES ($1, $2, 'sale', $3, $4, $5, $6, 'sale', $7)`
+        : `INSERT INTO stock_logs (id, product_id, product_name, action, quantity_changed, previous_quantity, new_quantity, reference_id, reference_type, notes)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+      await client.query(logSql,
+        isPostgres()
+          ? [
+              item.product_id,
+              item.product_name,
+              item.quantity,
+              item.prev_quantity,
+              item.new_quantity,
+              sale.id,
+              `Sale #${sale.id.substring(0, 8)}`
+            ]
+          : [
+              crypto.randomUUID(),
+              item.product_id,
+              item.product_name,
+              'sale',
+              item.quantity,
+              item.prev_quantity,
+              item.new_quantity,
+              sale.id,
+              'sale',
+              `Sale #${sale.id.substring(0, 8)}`
+            ]
       );
     }
 
-    await client.query('COMMIT');
+    if (isPostgres()) {
+      await client.query('COMMIT');
+    }
 
     // Fetch complete sale with items
     const itemsResult = await client.query(
@@ -184,7 +254,9 @@ router.post('/', async (req, res) => {
       },
     });
   } catch (error) {
-    await client.query('ROLLBACK');
+    if (isPostgres()) {
+      await client.query('ROLLBACK');
+    }
     console.error('Sale error:', error.message);
     res.status(400).json({ success: false, error: error.message || 'Failed to record sale' });
   } finally {
@@ -197,18 +269,7 @@ router.get('/stats/summary', async (req, res) => {
   try {
     const { period = 'today' } = req.query;
 
-    let dateFilter = '';
-    switch (period) {
-      case 'today':
-        dateFilter = "AND s.created_at >= CURRENT_DATE";
-        break;
-      case 'week':
-        dateFilter = "AND s.created_at >= CURRENT_DATE - INTERVAL '7 days'";
-        break;
-      case 'month':
-        dateFilter = "AND s.created_at >= CURRENT_DATE - INTERVAL '30 days'";
-        break;
-    }
+    const dateFilter = getDateFilter(period);
 
     const result = await query(
       `SELECT
@@ -238,6 +299,7 @@ router.get('/stats/summary', async (req, res) => {
       },
     });
   } catch (error) {
+    console.error('Fetch sales stats error:', error);
     res.status(500).json({ success: false, error: 'Failed to fetch sales stats' });
   }
 });

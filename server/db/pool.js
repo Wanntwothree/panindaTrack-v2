@@ -132,9 +132,10 @@ async function initSqlite() {
         if (db && typeof db.export === 'function') {
           const data = db.export();
           fs.writeFileSync(dbPath, Buffer.from(data));
+          console.log('💾 Database saved to disk');
         }
       } catch (error) {
-        console.error('❌ Failed to save database:', error.message);
+        console.error('❌ Failed to save database (non-fatal):', error);
       }
     }
 
@@ -151,6 +152,19 @@ async function initSqlite() {
       const result = originalRun(sql, params);
       saveDb();
       return result;
+    };
+
+    // Wrap prepare to auto-save on statement.run()
+    const originalPrepare = db.prepare.bind(db);
+    db.prepare = function(sql) {
+      const stmt = originalPrepare(sql);
+      const originalStmtRun = stmt.run.bind(stmt);
+      stmt.run = function(params) {
+        const result = originalStmtRun(params);
+        saveDb();
+        return result;
+      };
+      return stmt;
     };
 
     // Also save on process exit
@@ -235,14 +249,22 @@ export async function query(text, params = []) {
       const sql = text.replace(/\$(\d+)/g, '?');
       const trimmed = sql.trim().toUpperCase();
 
+      console.log('🔍 SQL:', sql, '| params:', params);
+
       if (trimmed.startsWith('SELECT')) {
+        console.log('🔍 Using prepared statement for SELECT');
         const stmt = sqliteDb.prepare(sql);
         const rows = [];
+        // Bind parameters if any
+        if (params && params.length > 0) {
+          stmt.bind(params);
+        }
         while (stmt.step()) {
           rows.push(stmt.getAsObject());
         }
         stmt.free();
         result = { rows, rowCount: rows.length };
+        console.log('🔍 SELECT result:', rows.length, 'rows');
       } else if (trimmed.startsWith('INSERT') && sql.includes('RETURNING')) {
         // Handle INSERT ... RETURNING for SQLite
         const returningMatch = sql.match(/RETURNING\s+(.+)$/i);
@@ -261,8 +283,10 @@ export async function query(text, params = []) {
         result = { rows: row ? [row] : [], rowCount: 1 };
       } else {
         const stmt = sqliteDb.prepare(sql);
+        console.log('🔍 Prepared INSERT/UPDATE, params:', params);
         stmt.run(params);
         const changes = sqliteDb.getRowsModified();
+        console.log('🔍 INSERT/UPDATE changes:', changes);
         stmt.free();
         result = { rows: [], rowCount: changes };
       }

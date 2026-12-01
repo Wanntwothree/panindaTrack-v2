@@ -1,9 +1,34 @@
-// Stock Logs API Routes
+// Stock Logs API Routes - Compatible with SQLite (local) + PostgreSQL (production)
 
 import express from 'express';
 import { query } from '../db/pool.js';
 
 const router = express.Router();
+
+// Helper to detect database type
+function isPostgres() {
+  return process.env.NODE_ENV === 'production' ||
+         process.env.DATABASE_URL ||
+         (process.env.DB_HOST && process.env.DB_PASSWORD);
+}
+
+// Date filter helpers
+function getDateFilter(period) {
+  if (isPostgres()) {
+    switch (period) {
+      case 'today': return "AND created_at >= CURRENT_DATE";
+      case 'week': return "AND created_at >= CURRENT_DATE - INTERVAL '7 days'";
+      case 'month': return "AND created_at >= CURRENT_DATE - INTERVAL '30 days'";
+    }
+  } else {
+    switch (period) {
+      case 'today': return "AND created_at >= date('now')";
+      case 'week': return "AND created_at >= date('now', '-7 days')";
+      case 'month': return "AND created_at >= date('now', '-30 days')";
+    }
+  }
+  return '';
+}
 
 // GET /api/stock-logs - Get all stock logs (with filters)
 router.get('/', async (req, res) => {
@@ -17,56 +42,82 @@ router.get('/', async (req, res) => {
       limit = 50,
     } = req.query;
 
-    let sql = `
-      SELECT sl.*, p.name as product_name, p.category
-      FROM stock_logs sl
-      LEFT JOIN products p ON sl.product_id = p.id
-      WHERE 1=1
-    `;
+    // Use simpler query without JOIN to avoid SQLite datatype mismatch
+    let sql = `SELECT * FROM stock_logs WHERE 1=1`;
     const params = [];
     let paramIndex = 1;
 
     if (product_id) {
-      sql += ` AND sl.product_id = $${paramIndex++}`;
+      sql += ` AND product_id = $${paramIndex++}`;
       params.push(product_id);
     }
 
     if (action) {
-      sql += ` AND sl.action = $${paramIndex++}`;
+      sql += ` AND action = $${paramIndex++}`;
       params.push(action);
     }
 
     if (start_date) {
-      sql += ` AND sl.created_at >= $${paramIndex++}`;
+      sql += ` AND created_at >= $${paramIndex++}`;
       params.push(start_date);
     }
 
     if (end_date) {
-      sql += ` AND sl.created_at <= $${paramIndex++}`;
+      sql += ` AND created_at <= $${paramIndex++}`;
       params.push(end_date);
     }
 
-    sql += ` ORDER BY sl.created_at DESC`;
+    sql += ` ORDER BY created_at DESC`;
 
     // Pagination
     const offset = (parseInt(page) - 1) * parseInt(limit);
     sql += ` LIMIT $${paramIndex++} OFFSET $${paramIndex++}`;
     params.push(parseInt(limit), offset);
 
+    // Build count query with same filters
+    let countSql = `SELECT COUNT(*) as count FROM stock_logs WHERE 1=1`;
+    const countParams = [];
+    let countParamIndex = 1;
+
+    if (product_id) {
+      countSql += ` AND product_id = $${countParamIndex++}`;
+      countParams.push(product_id);
+    }
+    if (action) {
+      countSql += ` AND action = $${countParamIndex++}`;
+      countParams.push(action);
+    }
+    if (start_date) {
+      countSql += ` AND created_at >= $${countParamIndex++}`;
+      countParams.push(start_date);
+    }
+    if (end_date) {
+      countSql += ` AND created_at <= $${countParamIndex++}`;
+      countParams.push(end_date);
+    }
+
     const [logsResult, countResult] = await Promise.all([
       query(sql, params),
-      query(
-        `SELECT COUNT(*) FROM stock_logs sl WHERE 1=1
-         ${product_id ? `AND sl.product_id = '${product_id}'` : ''}
-         ${action ? `AND sl.action = '${action}'` : ''}
-         ${start_date ? `AND sl.created_at >= '${start_date}'` : ''}
-         ${end_date ? `AND sl.created_at <= '${end_date}'` : ''}`
-      ),
+      query(countSql, countParams),
     ]);
+
+    // Enrich with product info (separate query for each log entry)
+    const enrichedLogs = [];
+    for (const log of logsResult.rows) {
+      const productResult = await query(
+        'SELECT name, category FROM products WHERE id = $1',
+        [log.product_id]
+      );
+      enrichedLogs.push({
+        ...log,
+        product_name: productResult.rows[0]?.name || log.product_name,
+        category: productResult.rows[0]?.category || 'Unknown'
+      });
+    }
 
     res.json({
       success: true,
-      data: logsResult.rows,
+      data: enrichedLogs,
       pagination: {
         page: parseInt(page),
         limit: parseInt(limit),
@@ -75,6 +126,7 @@ router.get('/', async (req, res) => {
       },
     });
   } catch (error) {
+    console.error('Fetch stock logs error:', error);
     res.status(500).json({ success: false, error: 'Failed to fetch stock logs' });
   }
 });
@@ -84,18 +136,7 @@ router.get('/stats/summary', async (req, res) => {
   try {
     const { period = 'today' } = req.query;
 
-    let dateFilter = '';
-    switch (period) {
-      case 'today':
-        dateFilter = "AND created_at >= CURRENT_DATE";
-        break;
-      case 'week':
-        dateFilter = "AND created_at >= CURRENT_DATE - INTERVAL '7 days'";
-        break;
-      case 'month':
-        dateFilter = "AND created_at >= CURRENT_DATE - INTERVAL '30 days'";
-        break;
-    }
+    const dateFilter = getDateFilter(period);
 
     const result = await query(
       `SELECT
@@ -109,6 +150,7 @@ router.get('/stats/summary', async (req, res) => {
 
     res.json({ success: true, data: result.rows });
   } catch (error) {
+    console.error('Fetch stock stats error:', error);
     res.status(500).json({ success: false, error: 'Failed to fetch stock stats' });
   }
 });

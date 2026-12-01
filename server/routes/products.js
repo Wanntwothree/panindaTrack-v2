@@ -1,9 +1,17 @@
-// Products API Routes
+// Products API Routes - Compatible with SQLite (local) + PostgreSQL (production)
 
 import express from 'express';
 import { query, getClient } from '../db/pool.js';
+import crypto from 'crypto';
 
 const router = express.Router();
+
+// Helper to detect database type
+function isPostgres() {
+  return process.env.NODE_ENV === 'production' ||
+         process.env.DATABASE_URL ||
+         (process.env.DB_HOST && process.env.DB_PASSWORD);
+}
 
 // GET /api/products - List all products (with optional category filter)
 router.get('/', async (req, res) => {
@@ -13,7 +21,7 @@ router.get('/', async (req, res) => {
     const params = [];
 
     if (category && category !== 'All') {
-      sql += ' WHERE category = $1';
+      sql += isPostgres() ? ' WHERE category = $1' : ' WHERE category = ?';
       params.push(category);
     }
 
@@ -29,12 +37,10 @@ router.get('/', async (req, res) => {
 // GET /api/products/categories - Get unique categories with counts
 router.get('/categories', async (req, res) => {
   try {
-    const result = await query(`
-      SELECT category, COUNT(*) as count
-      FROM products
-      GROUP BY category
-      ORDER BY category ASC
-    `);
+    const sql = isPostgres()
+      ? `SELECT category, COUNT(*) as count FROM products GROUP BY category ORDER BY category ASC`
+      : `SELECT category, COUNT(*) as count FROM products GROUP BY category ORDER BY category ASC`;
+    const result = await query(sql);
     res.json({ success: true, data: result.rows });
   } catch (error) {
     res.status(500).json({ success: false, error: 'Failed to fetch categories' });
@@ -45,7 +51,8 @@ router.get('/categories', async (req, res) => {
 router.get('/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const result = await query('SELECT * FROM products WHERE id = $1', [id]);
+    const sql = isPostgres() ? 'SELECT * FROM products WHERE id = $1' : 'SELECT * FROM products WHERE id = ?';
+    const result = await query(sql, [id]);
 
     if (result.rows.length === 0) {
       return res.status(404).json({ success: false, error: 'Product not found' });
@@ -66,28 +73,47 @@ router.post('/', async (req, res) => {
       return res.status(400).json({ success: false, error: 'Name and category are required' });
     }
 
-    const result = await query(
-      `INSERT INTO products (name, category, price, quantity)
-       VALUES ($1, $2, $3, $4)
-       RETURNING *`,
-      [name.trim(), category.trim(), price || 0, quantity || 0]
-    );
+    let result;
+    if (isPostgres()) {
+      result = await query(
+        `INSERT INTO products (name, category, price, quantity)
+         VALUES ($1, $2, $3, $4)
+         RETURNING *`,
+        [name.trim(), category.trim(), price || 0, quantity || 0]
+      );
+    } else {
+      // SQLite - insert then select
+      const newId = crypto.randomUUID();
+      await query(
+        `INSERT INTO products (id, name, category, price, quantity)
+         VALUES (?, ?, ?, ?, ?)`,
+        [newId, name.trim(), category.trim(), price || 0, quantity || 0]
+      );
+      result = await query(
+        `SELECT * FROM products WHERE id = ?`,
+        [newId]
+      );
+    }
+
+    console.log('Create result:', JSON.stringify(result, null, 2));
+
+    const product = result.rows[0];
 
     // Log initial stock
-    const product = result.rows[0];
-    if (product.quantity > 0) {
+    if (product && product.quantity > 0) {
       await query(
-        `INSERT INTO stock_logs (product_id, product_name, action, quantity_changed, previous_quantity, new_quantity, reference_type, notes)
-         VALUES ($1, $2, 'stock_in', $3, 0, $3, 'manual', 'Initial stock')`,
-        [product.id, product.name, product.quantity]
+        isPostgres()
+          ? `INSERT INTO stock_logs (product_id, product_name, action, quantity_changed, previous_quantity, new_quantity, reference_type, notes)
+             VALUES ($1, $2, 'stock_in', $3, 0, $3, 'manual', 'Initial stock')`
+          : `INSERT INTO stock_logs (id, product_id, product_name, action, quantity_changed, previous_quantity, new_quantity, reference_id, reference_type, notes)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        isPostgres() ? [product.id, product.name, product.quantity] : [crypto.randomUUID(), product.id, product.name, 'stock_in', product.quantity, 0, product.quantity, null, 'manual', 'Initial stock']
       );
     }
 
     res.status(201).json({ success: true, data: product });
   } catch (error) {
-    if (error.code === '23505') {
-      return res.status(409).json({ success: false, error: 'Product already exists' });
-    }
+    console.error('Create product error:', error);
     res.status(500).json({ success: false, error: 'Failed to create product' });
   }
 });
@@ -99,7 +125,8 @@ router.put('/:id', async (req, res) => {
     const { name, category, price, quantity } = req.body;
 
     // Get current product for stock log
-    const current = await query('SELECT * FROM products WHERE id = $1', [id]);
+    const currentSql = isPostgres() ? 'SELECT * FROM products WHERE id = $1' : 'SELECT * FROM products WHERE id = ?';
+    const current = await query(currentSql, [id]);
     if (current.rows.length === 0) {
       return res.status(404).json({ success: false, error: 'Product not found' });
     }
@@ -108,39 +135,73 @@ router.put('/:id', async (req, res) => {
     const prevQuantity = currentProduct.quantity;
     const newQuantity = quantity !== undefined ? quantity : currentProduct.quantity;
 
-    const result = await query(
-      `UPDATE products
-       SET name = COALESCE($1, name),
-           category = COALESCE($2, category),
-           price = COALESCE($3, price),
-           quantity = COALESCE($4, quantity),
-           updated_at = NOW()
-       WHERE id = $5
-       RETURNING *`,
-      [name?.trim(), category?.trim(), price, newQuantity, id]
-    );
+    let result;
+    if (isPostgres()) {
+      result = await query(
+        `UPDATE products
+         SET name = COALESCE($1, name),
+             category = COALESCE($2, category),
+             price = COALESCE($3, price),
+             quantity = COALESCE($4, quantity),
+             updated_at = NOW()
+         WHERE id = $5
+         RETURNING *`,
+        [name?.trim(), category?.trim(), price, newQuantity, id]
+      );
+    } else {
+      // SQLite - build dynamic update
+      const updates = [];
+      const params = [];
+      if (name !== undefined) { updates.push('name = ?'); params.push(name.trim()); }
+      if (category !== undefined) { updates.push('category = ?'); params.push(category.trim()); }
+      if (price !== undefined) { updates.push('price = ?'); params.push(price); }
+      if (quantity !== undefined) { updates.push('quantity = ?'); params.push(newQuantity); }
+      updates.push('updated_at = datetime(\'now\')');
+      params.push(id);
+
+      await query(
+        `UPDATE products SET ${updates.join(', ')} WHERE id = ?`,
+        params
+      );
+      result = await query('SELECT * FROM products WHERE id = ?', [id]);
+    }
 
     const updatedProduct = result.rows[0];
 
     // Log stock change if quantity changed
     if (newQuantity !== prevQuantity) {
       await query(
-        `INSERT INTO stock_logs (product_id, product_name, action, quantity_changed, previous_quantity, new_quantity, reference_type, notes)
-         VALUES ($1, $2, $3, $4, $5, $6, 'manual', $7)`,
-        [
-          id,
-          updatedProduct.name,
-          newQuantity > prevQuantity ? 'stock_in' : 'stock_out',
-          Math.abs(newQuantity - prevQuantity),
-          prevQuantity,
-          newQuantity,
-          `Quantity adjusted from ${prevQuantity} to ${newQuantity}`
-        ]
+        isPostgres()
+          ? `INSERT INTO stock_logs (product_id, product_name, action, quantity_changed, previous_quantity, new_quantity, reference_type, notes)
+             VALUES ($1, $2, $3, $4, $5, $6, 'manual', $7)`
+          : `INSERT INTO stock_logs (id, product_id, product_name, action, quantity_changed, previous_quantity, new_quantity, reference_type, notes)
+             VALUES (?, ?, ?, ?, ?, ?, 'manual', ?)`,
+        isPostgres()
+          ? [
+              id,
+              updatedProduct.name,
+              newQuantity > prevQuantity ? 'stock_in' : 'stock_out',
+              Math.abs(newQuantity - prevQuantity),
+              prevQuantity,
+              newQuantity,
+              `Quantity adjusted from ${prevQuantity} to ${newQuantity}`
+            ]
+          : [
+              crypto.randomUUID(),
+              id,
+              updatedProduct.name,
+              newQuantity > prevQuantity ? 'stock_in' : 'stock_out',
+              Math.abs(newQuantity - prevQuantity),
+              prevQuantity,
+              newQuantity,
+              `Quantity adjusted from ${prevQuantity} to ${newQuantity}`
+            ]
       );
     }
 
     res.json({ success: true, data: updatedProduct });
   } catch (error) {
+    console.error('Update product error:', error);
     res.status(500).json({ success: false, error: 'Failed to update product' });
   }
 });
@@ -150,17 +211,30 @@ router.delete('/:id', async (req, res) => {
   try {
     const { id } = req.params;
 
-    const result = await query('DELETE FROM products WHERE id = $1 RETURNING *', [id]);
+    // For SQLite, select first then delete (no RETURNING support)
+    let product = null;
+    if (!isPostgres()) {
+      const selectResult = await query('SELECT * FROM products WHERE id = ?', [id]);
+      if (selectResult.rows.length === 0) {
+        return res.status(404).json({ success: false, error: 'Product not found' });
+      }
+      product = selectResult.rows[0];
+    }
 
-    if (result.rows.length === 0) {
+    const sql = isPostgres() ? 'DELETE FROM products WHERE id = $1 RETURNING *' : 'DELETE FROM products WHERE id = ?';
+    const result = await query(sql, [id]);
+
+    if (isPostgres() && result.rows.length === 0) {
       return res.status(404).json({ success: false, error: 'Product not found' });
     }
 
-    res.json({ success: true, data: result.rows[0] });
-  } catch (error) {
-    if (error.code === '23503') {
-      return res.status(409).json({ success: false, error: 'Cannot delete product with existing sales records' });
+    if (!isPostgres() && result.rowCount === 0) {
+      return res.status(404).json({ success: false, error: 'Product not found' });
     }
+
+    res.json({ success: true, data: product || result.rows[0] });
+  } catch (error) {
+    console.error('Delete product error:', error);
     res.status(500).json({ success: false, error: 'Failed to delete product' });
   }
 });
@@ -169,10 +243,12 @@ router.delete('/:id', async (req, res) => {
 router.post('/:id/stock', async (req, res) => {
   const client = await getClient();
   try {
-    await client.query('BEGIN');
+    if (isPostgres()) {
+      await client.query('BEGIN');
+    }
 
     const { id } = req.params;
-    const { action, quantity, notes } = req.body; // action: 'stock_in' | 'stock_out'
+    const { action, quantity, notes } = req.body;
 
     if (!action || !['stock_in', 'stock_out'].includes(action)) {
       return res.status(400).json({ success: false, error: 'Invalid action. Use stock_in or stock_out' });
@@ -184,7 +260,10 @@ router.post('/:id/stock', async (req, res) => {
     }
 
     // Get current product
-    const current = await client.query('SELECT * FROM products WHERE id = $1 FOR UPDATE', [id]);
+    const currentSql = isPostgres()
+      ? 'SELECT * FROM products WHERE id = $1 FOR UPDATE'
+      : 'SELECT * FROM products WHERE id = ?';
+    const current = await client.query(currentSql, [id]);
     if (current.rows.length === 0) {
       return res.status(404).json({ success: false, error: 'Product not found' });
     }
@@ -198,23 +277,33 @@ router.post('/:id/stock', async (req, res) => {
     }
 
     // Update product quantity
-    const result = await client.query(
-      `UPDATE products SET quantity = $1, updated_at = NOW() WHERE id = $2 RETURNING *`,
-      [newQuantity, id]
-    );
+    const updateSql = isPostgres()
+      ? `UPDATE products SET quantity = $1, updated_at = NOW() WHERE id = $2 RETURNING *`
+      : `UPDATE products SET quantity = ?, updated_at = datetime('now') WHERE id = ?`;
+    const result = await client.query(updateSql, [newQuantity, id]);
 
     // Log stock change
-    await client.query(
-      `INSERT INTO stock_logs (product_id, product_name, action, quantity_changed, previous_quantity, new_quantity, reference_type, notes)
-       VALUES ($1, $2, $3, $4, $5, $6, 'manual', $7)`,
-      [id, product.name, action, qty, prevQuantity, newQuantity, notes || 'Manual stock adjustment']
+    const logSql = isPostgres()
+      ? `INSERT INTO stock_logs (product_id, product_name, action, quantity_changed, previous_quantity, new_quantity, reference_type, notes)
+         VALUES ($1, $2, $3, $4, $5, $6, 'manual', $7)`
+      : `INSERT INTO stock_logs (id, product_id, product_name, action, quantity_changed, previous_quantity, new_quantity, reference_id, reference_type, notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+    await client.query(logSql,
+      isPostgres()
+        ? [id, product.name, action, qty, prevQuantity, newQuantity, notes || 'Manual stock adjustment']
+        : [crypto.randomUUID(), id, product.name, action, qty, prevQuantity, newQuantity, null, 'manual', notes || 'Manual stock adjustment']
     );
 
-    await client.query('COMMIT');
+    if (isPostgres()) {
+      await client.query('COMMIT');
+    }
 
     res.json({ success: true, data: result.rows[0] });
   } catch (error) {
-    await client.query('ROLLBACK');
+    if (isPostgres()) {
+      await client.query('ROLLBACK');
+    }
+    console.error('Adjust stock error:', error);
     res.status(500).json({ success: false, error: 'Failed to adjust stock' });
   } finally {
     client.release();
@@ -225,12 +314,13 @@ router.post('/:id/stock', async (req, res) => {
 router.get('/:id/stock-logs', async (req, res) => {
   try {
     const { id } = req.params;
-    const result = await query(
-      `SELECT * FROM stock_logs WHERE product_id = $1 ORDER BY created_at DESC LIMIT 50`,
-      [id]
-    );
+    const sql = isPostgres()
+      ? `SELECT * FROM stock_logs WHERE product_id = $1 ORDER BY created_at DESC LIMIT 50`
+      : `SELECT * FROM stock_logs WHERE product_id = ? ORDER BY created_at DESC LIMIT 50`;
+    const result = await query(sql, [id]);
     res.json({ success: true, data: result.rows });
   } catch (error) {
+    console.error('Fetch stock logs error:', error);
     res.status(500).json({ success: false, error: 'Failed to fetch stock logs' });
   }
 });

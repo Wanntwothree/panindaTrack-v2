@@ -1,14 +1,27 @@
-// Database Schema Setup for PanindaTrack
+// Database Schema Setup for PostgreSQL (Production)
 // Run with: npm run db:setup
+// NOTE: In local development (SQLite), tables are auto-created in pool.js
 
 import pg from 'pg';
 import dotenv from 'dotenv';
 
 dotenv.config();
 
+const isProduction = process.env.NODE_ENV === 'production';
+const hasPostgres = process.env.DATABASE_URL || (process.env.DB_HOST && process.env.DB_PASSWORD);
+
+if (!isProduction && !hasPostgres) {
+  console.log('ℹ️  Local SQLite mode — tables auto-created in pool.js');
+  console.log('   Run this script only for PostgreSQL/Supabase setup.');
+  process.exit(0);
+}
+
 const { Pool } = pg;
 
 const pool = new Pool({
+  connectionString: process.env.DATABASE_URL
+    ? process.env.DATABASE_URL
+    : undefined,
   host: process.env.DB_HOST,
   port: process.env.DB_PORT || 5432,
   database: process.env.DB_NAME,
@@ -60,8 +73,8 @@ CREATE TABLE IF NOT EXISTS stock_logs (
     quantity_changed INTEGER NOT NULL,
     previous_quantity INTEGER NOT NULL,
     new_quantity INTEGER NOT NULL,
-    reference_id UUID, -- Can reference sale_id or be null
-    reference_type VARCHAR(20), -- 'sale', 'manual', etc.
+    reference_id UUID,
+    reference_type VARCHAR(20),
     notes TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -94,9 +107,9 @@ CREATE TRIGGER update_products_updated_at
 async function setupDatabase() {
   const client = await pool.connect();
   try {
-    console.log('Setting up database schema...');
+    console.log('Setting up PostgreSQL database schema...');
     await client.query(schema);
-    console.log('✅ Database schema created successfully!');
+    console.log('✅ PostgreSQL schema created successfully!');
   } catch (error) {
     console.error('❌ Error setting up database:', error.message);
     throw error;

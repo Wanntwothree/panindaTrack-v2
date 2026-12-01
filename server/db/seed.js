@@ -1,14 +1,27 @@
-// Database Seed Script for PanindaTrack
+// Database Seed Script for PostgreSQL (Production)
 // Run with: npm run db:seed
+// NOTE: In local development (SQLite), data is auto-seeded in pool.js
 
 import pg from 'pg';
 import dotenv from 'dotenv';
 
 dotenv.config();
 
+const isProduction = process.env.NODE_ENV === 'production';
+const hasPostgres = process.env.DATABASE_URL || (process.env.DB_HOST && process.env.DB_PASSWORD);
+
+if (!isProduction && !hasPostgres) {
+  console.log('ℹ️  Local SQLite mode — data auto-seeded in pool.js');
+  console.log('   Run this script only for PostgreSQL/Supabase seeding.');
+  process.exit(0);
+}
+
 const { Pool } = pg;
 
 const pool = new Pool({
+  connectionString: process.env.DATABASE_URL
+    ? process.env.DATABASE_URL
+    : undefined,
   host: process.env.DB_HOST,
   port: process.env.DB_PORT || 5432,
   database: process.env.DB_NAME,
@@ -45,17 +58,12 @@ async function seedDatabase() {
     console.log('Seeding initial products...');
 
     for (const product of initialProducts) {
-      await client.query(
-        `INSERT INTO products (name, category, price, quantity) VALUES ($1, $2, $3, $4)`,
+      const { rows } = await client.query(
+        `INSERT INTO products (name, category, price, quantity) VALUES ($1, $2, $3, $4) RETURNING id`,
         [product.name, product.category, product.price, product.quantity]
       );
 
       // Also create initial stock log entry
-      const { rows } = await client.query(
-        `SELECT id FROM products WHERE name = $1`,
-        [product.name]
-      );
-
       await client.query(
         `INSERT INTO stock_logs (product_id, product_name, action, quantity_changed, previous_quantity, new_quantity, reference_type, notes)
          VALUES ($1, $2, 'stock_in', $3, 0, $3, 'manual', 'Initial stock')`,

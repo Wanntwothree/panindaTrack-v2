@@ -15,6 +15,7 @@ dotenv.config();
 import productsRouter from './routes/products.js';
 import salesRouter from './routes/sales.js';
 import stockLogsRouter from './routes/stockLogs.js';
+import { ensureInitialized } from './db/pool.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -90,6 +91,9 @@ process.on('SIGINT', () => shutdown('SIGINT'));
 // Start server
 async function start() {
   console.log('🚀 Starting PanindaTrack server...');
+
+  // Initialize database (wait for SQLite to be ready)
+  await ensureInitialized();
 
   // Test database connection
   const dbConnected = await testConnection();

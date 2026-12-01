@@ -1,0 +1,53 @@
+# PanindaTrack Docker Compose for Local Development
+# Usage: docker-compose up -d
+
+version: '3.8'
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: builder  # Use builder stage for dev with hot reload
+    container_name: panindatrack-app
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=development
+      - PORT=3000
+      # Database (use Supabase credentials)
+      - DB_HOST=${DB_HOST}
+      - DB_PORT=${DB_PORT:-5432}
+      - DB_NAME=${DB_NAME:-postgres}
+      - DB_USER=${DB_USER:-postgres}
+      - DB_PASSWORD=${DB_PASSWORD}
+      - DB_SSL=true
+      - CORS_ORIGIN=http://localhost:3000
+      - SESSION_SECRET=${SESSION_SECRET}
+    volumes:
+      - ./server:/app/server
+      - ./public:/app/public
+      - /app/node_modules
+    command: npm run dev
+    restart: unless-stopped
+
+  # Optional: Local PostgreSQL for development (if not using Supabase)
+  # postgres:
+  #   image: postgres:16-alpine
+  #   container_name: panindatrack-db
+  #   environment:
+  #     - POSTGRES_DB=panindatrack
+  #     - POSTGRES_USER=postgres
+  #     - POSTGRES_PASSWORD=postgres
+  #   ports:
+  #     - "5432:5432"
+  #   volumes:
+  #     - postgres_data:/var/lib/postgresql/data
+  #   healthcheck:
+  #     test: ["CMD-SHELL", "pg_isready -U postgres"]
+  #     interval: 10s
+  #     timeout: 5s
+  #     retries: 5
+
+# volumes:
+#   postgres_data:

@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PanindaTrack</title>
+    <link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+    <div class="container">
+        <header class="header">
+            <h1 class="logo">panindaTrack</h1>
+            <div class="header-actions">
+                <button class="btn" id="editBtn">Edit</button>
+                <button class="btn" id="addProductBtn">Add product</button>
+            </div>
+        </header>
+
+        <nav class="category-nav" id="categoryNav" aria-label="Product categories">
+            <!-- Category buttons will be rendered here -->
+        </nav>
+
+        <section class="product-table">
+            <div class="table-header">
+                <h2>Product name</h2>
+                <h2 class="price-header">Price</h2>
+            </div>
+            <ul class="product-list" id="productList">
+                <!-- Products will be rendered here by JavaScript -->
+            </ul>
+        </section>
+    </div>
+
+    <script src="js/app.js"></script>
+</body>
+</html>

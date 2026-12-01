@@ -1,0 +1,41 @@
+# PanindaTrack Render Blueprint
+# Deploy via: https://render.com/deploy?repo=https://github.com/yourusername/panindatrack
+
+services:
+  - type: web
+    name: panindatrack
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    region: singapore  # or oregon, frankfurt, etc.
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "3000"
+      - key: DB_HOST
+        sync: false
+      - key: DB_PORT
+        value: "5432"
+      - key: DB_NAME
+        value: postgres
+      - key: DB_USER
+        sync: false
+      - key: DB_PASSWORD
+        sync: false
+      - key: DB_SSL
+        value: "true"
+      - key: CORS_ORIGIN
+        value: "https://panindatrack.onrender.com"
+      - key: SESSION_SECRET
+        generateValue: true
+    healthCheckPath: /api/health
+    autoDeploy: true
+
+# Optional: Managed PostgreSQL on Render (alternative to Supabase)
+# databases:
+#   - name: panindatrack-db
+#     plan: free
+#     databaseName: panindatrack
+#     user: panindatrack
+#     region: singapore
